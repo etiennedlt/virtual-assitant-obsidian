@@ -1,11 +1,30 @@
 import os
-import time
 import re
-from datetime import datetime, timedelta
+import json
+import uuid
+from datetime import datetime, date
 import ollama
 from pypdf import PdfReader
 from pptx import Presentation
 
+# ... lister_arborescence_cours et charger_contenu_document inchangées ...
+
+# ============================================================
+# IMPORT DE FICHIERS
+# ============================================================
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+
+def charger_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def sauver_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
 
 def lister_arborescence_cours(vault_path):
     notes = []
@@ -56,166 +75,186 @@ def charger_contenu_document(file_path):
         print(f"⚠️ Erreur lecture {file_path}: {e}")
     return content
 
-
-def poser_question_sur_les_cours(prompt, notes_selectionnees):
-    contexte_cours = ""
-    for note in notes_selectionnees:
-        contenu_texte = charger_contenu_document(note["file_path"])
-        contexte_cours += f"--- Document : {note['titre']} ({note['chemin']}) ---\n{contenu_texte}\n\n"
-
-    prompt_complet = f"""
-    Voici le contenu des documents de cours sélectionnés :
-    {contexte_cours}
-
-    En te basant strictement sur ces documents, réponds à la question suivante :
-    {prompt}
-    """
-
-    try:
-        debut = time.time()
-        response = ollama.chat(model='mistral', messages=[{'role': 'user', 'content': prompt_complet}])
-        fin = time.time()
-        temps_ecoule = round(fin - debut, 2)
-        return f"{response['message']['content']}\n\n*(Réponse générée localement en {temps_ecoule} secondes)*"
-    except Exception as e:
-        return f"Une erreur est survenue avec Ollama : {e}"
+def importer_fichier(vault_path, nom, contenu_bytes):
+    dossier = os.path.join(vault_path, "Imports")
+    os.makedirs(dossier, exist_ok=True)
+    with open(os.path.join(dossier, os.path.basename(nom)), "wb") as f:
+        f.write(contenu_bytes)
 
 
-def calculer_date_python(expression_jour):
-    """
-    Calcule mathématiquement la date exacte (JJ/MM) en fonction du jour actuel et de l'expression.
-    """
-    auj = datetime.now()
-    jour_actuel_idx = auj.weekday()  # 0=Lundi, 6=Dimanche
-
-    mapping_jours = {"lundi": 0, "mardi": 1, "mercredi": 2, "jeudi": 3, "vendredi": 4, "samedi": 5, "dimanche": 6}
-
-    expr = expression_jour.lower().strip()
-    cible_idx = -1
-
-    for j_nom, j_idx in mapping_jours.items():
-        if j_nom in expr:
-            cible_idx = j_idx
-            break
-
-    if cible_idx == -1:
-        return auj.strftime("%d/%m")  # Par défaut aujourd'hui si non trouvé
-
-    # Calcul de base pour trouver le prochain jour correspondant
-    jours_a_ajouter = (cible_idx - jour_actuel_idx) % 7
-    if jours_a_ajouter == 0:
-        jours_a_ajouter = 7  # Si c'est aujourd'hui même, on vise la semaine prochaine par défaut
-
-    # Si l'utilisateur précise explicitement "semaine prochaine" ou "de la semaine prochaine"
-    if "semaine prochaine" in expr or "prochain" in expr:
-        # Si le jour est déjà passé dans la semaine en cours ou si on veut s'assurer d'être la semaine prochaine
-        if "semaine prochaine" in expr and jours_a_ajouter < 7:
-            jours_a_ajouter += 7
-
-    date_finale = auj + timedelta(days=jours_a_ajouter)
-    return date_finale.strftime("%d/%m")
+# ============================================================
+# TÂCHES (format compatible avec le plugin Obsidian "Tasks")
+#   - [ ] Rendre le TP 📅 2026-12-03
+# ============================================================
+FICHIER_TACHES = "taches.md"
+RE_TACHE = re.compile(r"^- \[( |x)\] (.*?)(?: 📅 (\d{4}-\d{2}-\d{2}))?\s*$")
 
 
-def interpreter_et_ajouter_taches(vault_path, prompt_utilisateur):
-    """
-    L'IA extrait uniquement les couples (Jour / Description) et Python calcule les dates mathématiquement.
-    """
-    prompt_analyse = f"""
-    Analyse la phrase de l'étudiant et extrait chaque tâche sous la forme exacte suivante (une par ligne) :
-    [EXPRESSION_JOUR] | [DESCRIPTION]
-
-    Exemples d'expressions de jour à extraire : "mardi", "mercredi prochain", "mardi de la semaine prochaine".
-    N'ajoute aucun texte superflu, uniquement les lignes au format demandé.
-
-    Phrase : "{prompt_utilisateur}"
-    """
-
-    try:
-        response = ollama.chat(model='mistral', messages=[{'role': 'user', 'content': prompt_analyse}])
-        reponse_ia = response['message']['content'].strip()
-
-        taches_formatees = ""
-        for ligne in reponse_ia.split("\n"):
-            if "|" in ligne:
-                parties = ligne.split("|")
-                expression_jour = parties[0].strip().replace("-", "").strip()
-                description = parties[1].strip()
-
-                # C'est Python qui calcule la vraie date mathématiquement !
-                date_calculee = calculer_date_python(expression_jour)
-                taches_formatees += f"- [ ] [{date_calculee}] {description}\n"
-
-        fichier_taches = os.path.join(vault_path, "taches.md")
-        lignes_existantes = []
-        if os.path.exists(fichier_taches):
-            with open(fichier_taches, "r", encoding="utf-8") as f:
-                lignes_existantes = f.readlines()
-
-        contenu_final = "# 📋 Mes Tâches et Calendrier\n\n"
-        for ligne in lignes_existantes:
-            if ligne.strip().startswith("- [ ]") and "[" in ligne and "]" in ligne:
-                contenu_final += ligne.strip() + "\n"
-
-        contenu_final += taches_formatees
-
-        with open(fichier_taches, "w", encoding="utf-8") as f:
-            f.write(contenu_final)
-
-        return taches_formatees.strip()
-    except Exception as e:
-        print(f"Erreur IA tâches : {e}")
-        return None
+def lire_taches(vault_path):
+    chemin = os.path.join(vault_path, FICHIER_TACHES)
+    taches = []
+    if not os.path.exists(chemin):
+        return taches
+    with open(chemin, "r", encoding="utf-8") as f:
+        for ligne in f:
+            m = RE_TACHE.match(ligne.rstrip("\n"))
+            if m:
+                taches.append({
+                    "fait": m.group(1) == "x",
+                    "description": m.group(2).strip(),
+                    "date": m.group(3) or "",
+                })
+    return taches
 
 
-def reinitialiser_taches(vault_path):
-    fichier_taches = os.path.join(vault_path, "taches.md")
-    try:
-        with open(fichier_taches, "w", encoding="utf-8") as f:
-            f.write("# 📋 Mes Tâches et Calendrier\n\n*(Calendrier réinitialisé)*\n")
-        return True
-    except Exception as e:
-        return False
+def sauver_taches(vault_path, taches):
+    taches = sorted(taches, key=lambda t: (t["date"] or "9999-99-99", t["description"]))
+    lignes = ["# 📋 Mes Tâches et Calendrier\n\n"]
+    for t in taches:
+        case = "x" if t["fait"] else " "
+        suffixe = f" 📅 {t['date']}" if t["date"] else ""
+        lignes.append(f"- [{case}] {t['description']}{suffixe}\n")
+    with open(os.path.join(vault_path, FICHIER_TACHES), "w", encoding="utf-8") as f:
+        f.writelines(lignes)
 
 
-def lire_taches_obsidian(vault_path):
-    fichier_taches = os.path.join(vault_path, "taches.md")
-    if not os.path.exists(fichier_taches):
-        return "Aucun fichier `taches.md` trouvé."
-    with open(fichier_taches, "r", encoding="utf-8") as f:
-        return f.read()
+def ajouter_tache(vault_path, description, date_tache):
+    taches = lire_taches(vault_path)
+    taches.append({"fait": False, "description": description.strip(),
+                   "date": date_tache.isoformat() if date_tache else ""})
+    sauver_taches(vault_path, taches)
 
 
 def nettoyer_taches_passees(vault_path):
-    fichier_taches = os.path.join(vault_path, "taches.md")
-    if not os.path.exists(fichier_taches):
-        return False
+    """Supprime les tâches faites et celles dont la date est dépassée."""
+    aujourdhui = date.today().isoformat()
+    gardees = [t for t in lire_taches(vault_path)
+               if not t["fait"] and (not t["date"] or t["date"] >= aujourdhui)]
+    sauver_taches(vault_path, gardees)
 
+
+# ============================================================
+# CONVERSATIONS (un fichier JSON par conversation, dans le coffre)
+# ============================================================
+DOSSIER_CONV = "Assistant_conversations"
+
+
+def _dossier_conv(vault_path):
+    chemin = os.path.join(vault_path, DOSSIER_CONV)
+    os.makedirs(chemin, exist_ok=True)
+    return chemin
+
+
+def creer_conversation(vault_path, titre="Nouvelle conversation"):
+    conv = {"id": uuid.uuid4().hex[:10], "titre": titre, "memoire": True,
+            "cree": datetime.now().isoformat(timespec="seconds"), "messages": []}
+    sauver_conversation(vault_path, conv)
+    return conv
+
+
+def sauver_conversation(vault_path, conv):
+    chemin = os.path.join(_dossier_conv(vault_path), f"{conv['id']}.json")
+    with open(chemin, "w", encoding="utf-8") as f:
+        json.dump(conv, f, ensure_ascii=False, indent=2)
+
+
+def charger_conversation(vault_path, conv_id):
+    chemin = os.path.join(_dossier_conv(vault_path), f"{conv_id}.json")
+    with open(chemin, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def lister_conversations(vault_path):
+    convs = []
+    dossier = _dossier_conv(vault_path)
+    for nom in os.listdir(dossier):
+        if nom.endswith(".json"):
+            try:
+                with open(os.path.join(dossier, nom), "r", encoding="utf-8") as f:
+                    c = json.load(f)
+                convs.append({"id": c["id"], "titre": c["titre"], "cree": c["cree"]})
+            except Exception:
+                pass
+    return sorted(convs, key=lambda c: c["cree"], reverse=True)
+
+
+def supprimer_conversation(vault_path, conv_id):
+    chemin = os.path.join(_dossier_conv(vault_path), f"{conv_id}.json")
+    if os.path.exists(chemin):
+        os.remove(chemin)
+
+
+# ============================================================
+# CHOIX DU MODÈLE OLLAMA
+# ============================================================
+def modeles_installes():
     try:
-        with open(fichier_taches, "r", encoding="utf-8") as f:
-            lignes = f.readlines()
+        rep = ollama.list()
+        liste = getattr(rep, "models", None) or rep["models"]
+        return sorted({getattr(m, "model", None) or m["model"] for m in liste})
+    except Exception:
+        return []
 
-        date_actuelle = datetime.now()
-        nouvelles_lignes = ["# 📋 Mes Tâches et Calendrier\n\n"]
 
-        for ligne in lignes:
-            if ligne.startswith("- [ ]"):
-                match = re.search(r'\[(\d{2})/(\d{2})\]', ligne)
-                if match:
-                    jour = int(match.group(1))
-                    mois = int(match.group(2))
-                    annee = date_actuelle.year
-                    try:
-                        date_tache = datetime(annee, mois, jour)
-                        if date_tache >= datetime(date_actuelle.year, date_actuelle.month, date_actuelle.day):
-                            nouvelles_lignes.append(ligne)
-                    except ValueError:
-                        nouvelles_lignes.append(ligne)
-                else:
-                    nouvelles_lignes.append(ligne)
+# (mots-clés déclencheurs, modèles préférés dans l'ordre)
+PROFILS = [
+    (["code", "python", "fonction", "bug", "erreur", "algorithme", "script", "sql", "java", "c++"],
+     ["qwen2.5-coder", "deepseek-coder", "codellama"]),
+    (["démontre", "prouve", "calcule", "probabilité", "intégrale", "équation",
+      "théorème", "exercice", "résous", "variance", "espérance"],
+     ["qwen3", "deepseek-r1", "phi4", "qwen2.5"]),
+]
+MODELES_DOCS_LONGS = ["llama3.1", "qwen2.5", "mistral-nemo"]
+MODELES_DEFAUT = ["mistral", "llama3.2", "llama3.1"]
 
-        with open(fichier_taches, "w", encoding="utf-8") as f:
-            f.writelines(nouvelles_lignes)
-        return True
-    except Exception as e:
-        print(f"Erreur nettoyage : {e}")
-        return False
+
+def _premier_installe(candidats, installes):
+    for c in candidats:
+        for m in installes:
+            if m.startswith(c):
+                return m
+    return None
+
+
+def choisir_modele(question, installes, nb_documents=0):
+    if not installes:
+        return None
+    q = question.lower()
+    for mots, candidats in PROFILS:
+        if any(mot in q for mot in mots):
+            choisi = _premier_installe(candidats, installes)
+            if choisi:
+                return choisi
+    if nb_documents >= 4:
+        choisi = _premier_installe(MODELES_DOCS_LONGS, installes)
+        if choisi:
+            return choisi
+    return _premier_installe(MODELES_DEFAUT, installes) or installes[0]
+
+
+# ============================================================
+# QUESTION / RÉPONSE (en streaming)
+# ============================================================
+def repondre(question, notes, historique, modele, memoire=True, num_ctx=8192):
+    # ~4 caractères par token ; on réserve environ la moitié du contexte aux documents
+    budget = int(num_ctx * 4 * 0.5)
+    par_doc = budget // max(len(notes), 1)
+
+    contexte = ""
+    for note in notes:
+        texte = charger_contenu_document(note["file_path"])[:par_doc]
+        contexte += f"--- Document : {note['titre']} ({note['chemin']}) ---\n{texte}\n\n"
+
+    consigne = "Tu es un assistant pour étudiant. Réponds en français."
+    if contexte:
+        consigne += (" Base-toi sur les documents suivants ; "
+                     "si la réponse n'y figure pas, dis-le clairement.\n\n" + contexte)
+
+    messages = [{"role": "system", "content": consigne}]
+    if memoire:
+        messages += [{"role": m["role"], "content": m["content"]} for m in historique[-20:]]
+    messages.append({"role": "user", "content": question})
+
+    for morceau in ollama.chat(model=modele, messages=messages, stream=True,
+                               options={"num_ctx": num_ctx}):
+        yield morceau["message"]["content"]
