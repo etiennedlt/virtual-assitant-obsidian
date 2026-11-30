@@ -6,6 +6,7 @@ from datetime import datetime, date
 import ollama
 from pypdf import PdfReader
 from pptx import Presentation
+import difflib
 
 # ... lister_arborescence_cours et charger_contenu_document inchangées ...
 
@@ -247,8 +248,11 @@ def repondre(question, notes, historique, modele, memoire=True, num_ctx=8192):
 
     consigne = "Tu es un assistant pour étudiant. Réponds en français."
     if contexte:
-        consigne += (" Base-toi sur les documents suivants ; "
-                     "si la réponse n'y figure pas, dis-le clairement.\n\n" + contexte)
+        consigne = ("Tu es un assistant pour étudiant. Réponds en français, en Markdown bien structuré : "
+                    "titres `##`, listes à puces, termes importants en **gras**, formules en LaTeX "
+                    "entre $...$ (ou $$...$$ pour une formule seule sur sa ligne). "
+                    "Tu ne peux ni créer de fichiers ni exécuter de commandes : "
+                    "ne propose jamais de commande shell.")
 
     messages = [{"role": "system", "content": consigne}]
     if memoire:
@@ -258,3 +262,71 @@ def repondre(question, notes, historique, modele, memoire=True, num_ctx=8192):
     for morceau in ollama.chat(model=modele, messages=messages, stream=True,
                                options={"num_ctx": num_ctx}):
         yield morceau["message"]["content"]
+
+def resoudre_dossier(vault_path, chemin_demande=None):
+    """Transforme '../p2/proba' en <coffre>/p2/proba, sans jamais sortir du coffre."""
+    propre = (chemin_demande or "").replace("\\", "/").strip().strip("/")
+    parties = [p for p in propre.split("/") if p not in ("", ".", "..")]
+    return os.path.join(vault_path, *(parties or ["Fiches_IA"]))
+
+
+def titre_court(question, max_mots=8):
+    texte = re.sub(r"\s+", " ", question).strip().rstrip("?!. ")
+    titre = " ".join(texte.split(" ")[:max_mots])
+    return titre[:1].upper() + titre[1:]
+
+
+def normaliser_latex(texte):
+    """Convertit \\( ... \\) et \\[ ... \\] en $ ... $ et $$ ... $$ (lus par Obsidian et Streamlit)."""
+    texte = re.sub(r"\\\[(.+?)\\\]", r"$$\1$$", texte, flags=re.DOTALL)
+    texte = re.sub(r"\\\((.+?)\\\)", r"$\1$", texte, flags=re.DOTALL)
+    return texte
+
+
+def enregistrer_note(vault_path, question, contenu, dossier=None, modele=None):
+    dest = resoudre_dossier(vault_path, dossier)
+    os.makedirs(dest, exist_ok=True)
+
+    # Nom de fichier court, sans écraser une note existante
+    nom = re.sub(r'[\\/:*?"<>|\n]', "", titre_court(question)).strip() or "Note"
+    chemin = os.path.join(dest, f"{nom}.md")
+    n = 2
+    while os.path.exists(chemin):
+        chemin = os.path.join(dest, f"{nom} ({n}).md")
+        n += 1
+
+    # Tags : fiche-ia + la matière (premier dossier du chemin)
+    tags = ["fiche-ia"]
+    matiere = os.path.relpath(dest, vault_path).split(os.sep)[0]
+    if matiere not in (".", "Fiches_IA"):
+        tags.append(re.sub(r"\s+", "_", matiere))
+
+    entete = ["---", f"date: {date.today().isoformat()}"]
+    if modele:
+        entete.append(f"modele: {modele}")
+    entete += [f"tags: [{', '.join(tags)}]", "---"]
+
+    citation = "\n".join("> " + ligne for ligne in question.strip().splitlines())
+    corps = ("\n".join(entete)
+             + f"\n\n> [!question] Question\n{citation}\n\n"
+             + normaliser_latex(contenu.strip()) + "\n")
+
+    with open(chemin, "w", encoding="utf-8") as f:
+        f.write(corps)
+    return chemin
+
+def _mot_proche(texte, mots, seuil=0.75):
+    """Vrai si un mot du texte ressemble à l'un des mots (tolère les fautes de frappe)."""
+    return any(difflib.get_close_matches(w, mots, n=1, cutoff=seuil)
+               for w in re.findall(r"\w+", texte.lower()))
+
+
+def detecter_demande_fichier(question):
+    """Renvoie le dossier demandé ('' si aucun), ou None si ce n'est pas une demande de fichier."""
+    if not _mot_proche(question, ["fichier", "fichiers", "note", "document"]):
+        return None
+    if not _mot_proche(question, ["fais", "fait", "crée", "cree", "créer", "génère", "genere",
+                                  "enregistre", "sauvegarde", "écris", "ecris", "mets"]):
+        return None
+    m = re.search(r"dossier\s+[\"']?([^\s\"']+)", question, re.IGNORECASE)
+    return m.group(1).rstrip(".,;:!?") if m else ""

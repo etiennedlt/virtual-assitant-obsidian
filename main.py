@@ -12,6 +12,7 @@ from fonctions import (
     creer_conversation, charger_conversation, sauver_conversation,
     lister_conversations, supprimer_conversation,
     modeles_installes, choisir_modele, repondre,
+    enregistrer_note, detecter_demande_fichier,
 )
 
 st.set_page_config(page_title="Assistant Obsidian Local", page_icon="📚", layout="wide")
@@ -182,15 +183,44 @@ with tab_chat:
     st.caption(f"Conversation : **{conv['titre']}** · mémoire "
                f"{'activée' if conv['memoire'] else 'désactivée'}")
 
-    for m in conv["messages"]:
+    for idx, m in enumerate(conv["messages"]):
         with st.chat_message(m["role"]):
             st.markdown(m["content"])
             if m.get("modele"):
                 st.caption(f"🤖 {m['modele']} · {m.get('duree', '?')} s")
+            if m["role"] == "assistant" and not m["content"].startswith("❌"):
+                if st.button("💾 Enregistrer dans le coffre", key=f"save_{conv['id']}_{idx}"):
+                    titre = conv["messages"][idx - 1]["content"]  # la question posée
+                    enregistrer_note(VAULT, titre, m["content"])
+                    st.toast("Note enregistrée dans Fiches_IA ✅")
 
     if question := st.chat_input("Posez une question sur vos cours..."):
-        if not installes:
+        dossier_demande = detecter_demande_fichier(question)
+
+        if dossier_demande is not None:
+            # --- Demande de création de fichier : Python s'en charge, pas l'IA
+            msgs = conv["messages"]
+            derniere = next((i for i in range(len(msgs) - 1, -1, -1)
+                             if msgs[i]["role"] == "assistant"
+                             and not msgs[i].get("systeme")
+                             and not msgs[i]["content"].startswith("❌")), None)
+            if derniere is None:
+                reponse = "Je n'ai encore aucune réponse à enregistrer : posez d'abord une question."
+            else:
+                titre = msgs[derniere - 1]["content"] if derniere > 0 else "note"
+                chemin = enregistrer_note(VAULT, titre, msgs[derniere]["content"], dossier_demande)
+                reponse = f"✅ Fichier créé dans le coffre : `{os.path.relpath(chemin, VAULT)}`"
+                charger_arborescence.clear()
+            conv["messages"] += [
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": reponse, "systeme": True},
+            ]
+            sauver_conversation(VAULT, conv)
+            st.rerun()
+
+        elif not installes:
             st.error("Ollama ne répond pas ou aucun modèle n'est installé.")
+
         else:
             modele = (choisir_modele(question, installes, len(notes_actives))
                       if choix_modele.startswith("Auto") else choix_modele)
@@ -206,7 +236,6 @@ with tab_chat:
                     reponse = f"❌ Erreur Ollama : {e}"
                     st.error(reponse)
                 duree = round(time.time() - debut, 1)
-                st.caption(f"🤖 {modele} · {duree} s")
 
             premier_message = len(conv["messages"]) == 0
             conv["messages"] += [
@@ -216,8 +245,7 @@ with tab_chat:
             if premier_message:
                 conv["titre"] = question[:40]
             sauver_conversation(VAULT, conv)
-            if premier_message:
-                st.rerun()
+            st.rerun()
 
 # -------------------------------------------------------------- TÂCHES
 with tab_taches:
