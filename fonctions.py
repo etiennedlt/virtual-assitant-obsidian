@@ -7,6 +7,8 @@ import ollama
 from pypdf import PdfReader
 from pptx import Presentation
 import difflib
+import unicodedata
+from collections import Counter
 
 # ... lister_arborescence_cours et charger_contenu_document inchangées ...
 
@@ -263,11 +265,67 @@ def repondre(question, notes, historique, modele, memoire=True, num_ctx=8192):
                                options={"num_ctx": num_ctx}):
         yield morceau["message"]["content"]
 
+def _norm(s):
+    """Minuscules sans accents, pour comparer des noms de dossiers."""
+    s = unicodedata.normalize("NFD", s.casefold())
+    return "".join(c for c in s if unicodedata.category(c) != "Mn")
+
+
 def resoudre_dossier(vault_path, chemin_demande=None):
-    """Transforme '../p2/proba' en <coffre>/p2/proba, sans jamais sortir du coffre."""
+    """Transforme 'cours/p2/réseaux' en <coffre>/p2/réseaux, sans jamais sortir du coffre."""
     propre = (chemin_demande or "").replace("\\", "/").strip().strip("/")
-    parties = [p for p in propre.split("/") if p not in ("", ".", "..")]
-    return os.path.join(vault_path, *(parties or ["Fiches_IA"]))
+    parties = [re.sub(r'[<>:"|?*]', "", p) for p in propre.split("/") if p not in ("", ".", "..")]
+    parties = [p for p in parties if p]
+
+    # le chemin peut commencer par le nom du coffre lui-même (ex. « cours/p2/réseaux »)
+    nom_coffre = os.path.basename(os.path.normpath(vault_path))
+    if parties and _norm(parties[0]) == _norm(nom_coffre):
+        parties = parties[1:]
+
+    if not parties:
+        return os.path.join(vault_path, "Fiches_IA")
+
+    courant = vault_path
+    for p in parties:
+        existant = None
+        if os.path.isdir(courant):
+            for nom in os.listdir(courant):
+                if os.path.isdir(os.path.join(courant, nom)) and _norm(nom) == _norm(p):
+                    existant = nom
+                    break
+        courant = os.path.join(courant, existant or p)
+    return courant
+
+
+ADJECTIFS_DOSSIER = ("selection", "actuel", "courant", "choisi", "coche", "active")
+
+
+def detecter_demande_fichier(question):
+    """Renvoie le dossier demandé ('' si aucun), ou None si ce n'est pas une demande de fichier."""
+    if not _mot_proche(question, ["fichier", "fichiers", "note", "document"]):
+        return None
+    if not _mot_proche(question, ["fais", "fait", "crée", "cree", "creer", "créer", "génère",
+                                  "genere", "enregistre", "sauvegarde", "écris", "ecris", "mets"]):
+        return None
+
+    # 1) un chemin avec / ou \ : « cours/p2/réseaux », « ../p2/proba »
+    m = re.search(r"[\"']?([^\s\"']*[/\\][^\s\"']*)", question)
+    if m:
+        return m.group(1).rstrip(".,;:!?")
+
+    # 2) « dans le dossier xxx » (sauf « dossier sélectionné », « dossier actuel », etc.)
+    m = re.search(r"dossier\s+[\"']?([^\s\"']+)", question, re.IGNORECASE)
+    if m:
+        mot = m.group(1).rstrip(".,;:!?")
+        if not _norm(mot).startswith(ADJECTIFS_DOSSIER):
+            return mot
+    return ""
+
+
+def dossier_par_defaut(notes_actives):
+    """Dossier des documents cochés (le plus fréquent s'il y en a plusieurs), sinon None."""
+    dossiers_choisis = [n["dossier"] for n in notes_actives if n["dossier"] != "Racine"]
+    return Counter(dossiers_choisis).most_common(1)[0][0] if dossiers_choisis else None
 
 
 def titre_court(question, max_mots=8):
@@ -319,14 +377,3 @@ def _mot_proche(texte, mots, seuil=0.75):
     """Vrai si un mot du texte ressemble à l'un des mots (tolère les fautes de frappe)."""
     return any(difflib.get_close_matches(w, mots, n=1, cutoff=seuil)
                for w in re.findall(r"\w+", texte.lower()))
-
-
-def detecter_demande_fichier(question):
-    """Renvoie le dossier demandé ('' si aucun), ou None si ce n'est pas une demande de fichier."""
-    if not _mot_proche(question, ["fichier", "fichiers", "note", "document"]):
-        return None
-    if not _mot_proche(question, ["fais", "fait", "crée", "cree", "créer", "génère", "genere",
-                                  "enregistre", "sauvegarde", "écris", "ecris", "mets"]):
-        return None
-    m = re.search(r"dossier\s+[\"']?([^\s\"']+)", question, re.IGNORECASE)
-    return m.group(1).rstrip(".,;:!?") if m else ""

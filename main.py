@@ -13,6 +13,7 @@ from fonctions import (
     lister_conversations, supprimer_conversation,
     modeles_installes, choisir_modele, repondre,
     enregistrer_note, detecter_demande_fichier,
+    dossier_par_defaut,
 )
 
 st.set_page_config(page_title="Assistant Obsidian Local", page_icon="📚", layout="wide")
@@ -188,11 +189,14 @@ with tab_chat:
             st.markdown(m["content"])
             if m.get("modele"):
                 st.caption(f"🤖 {m['modele']} · {m.get('duree', '?')} s")
-            if m["role"] == "assistant" and not m["content"].startswith("❌"):
+            if (m["role"] == "assistant" and not m.get("systeme")
+                    and not m["content"].startswith("❌")):
                 if st.button("💾 Enregistrer dans le coffre", key=f"save_{conv['id']}_{idx}"):
-                    titre = conv["messages"][idx - 1]["content"]  # la question posée
-                    enregistrer_note(VAULT, titre, m["content"])
-                    st.toast("Note enregistrée dans Fiches_IA ✅")
+                    titre = conv["messages"][idx - 1]["content"] if idx > 0 else "note"
+                    chemin = enregistrer_note(VAULT, titre, m["content"],
+                                              dossier_par_defaut(notes_actives), m.get("modele"))
+                    charger_arborescence.clear()
+                    st.toast(f"Note enregistrée : {os.path.relpath(chemin, VAULT)} ✅")
 
     if question := st.chat_input("Posez une question sur vos cours..."):
         dossier_demande = detecter_demande_fichier(question)
@@ -208,11 +212,16 @@ with tab_chat:
                 reponse = "Je n'ai encore aucune réponse à enregistrer : posez d'abord une question."
             else:
                 titre = msgs[derniere - 1]["content"] if derniere > 0 else "note"
-                chemin = enregistrer_note(VAULT, titre, msgs[derniere]["content"], dossier_demande)
-                reponse = f"✅ Fichier créé dans le coffre : `{os.path.relpath(chemin, VAULT)}`"
+                dossier_cible = dossier_demande or dossier_par_defaut(notes_actives)
+                chemin = enregistrer_note(VAULT, titre, msgs[derniere]["content"],
+                                          dossier_cible, msgs[derniere].get("modele"))
+                origine = ("indiqué dans votre demande" if dossier_demande
+                           else "des documents cochés" if dossier_cible
+                           else "par défaut")
+                reponse = f"✅ Fichier créé : `{os.path.relpath(chemin, VAULT)}` (dossier {origine})"
                 charger_arborescence.clear()
             conv["messages"] += [
-                {"role": "user", "content": question},
+                {"role": "user", "content": question, "systeme": True},
                 {"role": "assistant", "content": reponse, "systeme": True},
             ]
             sauver_conversation(VAULT, conv)
